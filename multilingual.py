@@ -977,7 +977,7 @@ def match_multilingual_intent(query: str, lang: str = "en", session_id: Optional
         'sabse zyada selling price', 'sabse jyada selling price',
         'which product has the highest selling price', 'product with the highest selling price',
         'product with highest selling price'
-    ]) or (('highest' in c_lower or 'maximum' in c_lower or 'most' in c_lower or 'sabse' in c_lower) and ('selling price' in c_lower or 'price' in c_lower or 'rate' in c_lower)):
+    ]) or (('highest' in c_lower or 'maximum' in c_lower or 'most' in c_lower or 'sabse' in c_lower) and ('selling price' in c_lower or 'price' in c_lower or bool(re.search(r'\brate\b', c_lower))) and not any(w in c_lower for w in ['revenue', 'sales', 'sold', 'bikne'])):
         return ("expensive_product", {})
     # 3. Lowest stock products
     if any(phrase in c_lower for phrase in [
@@ -1106,7 +1106,7 @@ def match_multilingual_intent(query: str, lang: str = "en", session_id: Optional
             return ('product_sales_revenue', {'product_name': cand})
 
     # 5B-10. Hinglish Quantity / Kitne hai (e.g. Chair kitne hai, Kitne Chair available hain)
-    if not any(k in c_lower for k in ['profit', 'margin', 'munafa', 'labh', 'price', 'keemat', 'cost', 'rate', 'bhav', 'bechne']):
+    if not any(k in c_lower for k in ['profit', 'margin', 'munafa', 'labh', 'price', 'keemat', 'cost', 'rate', 'bhav', 'bechne', 'stock', 'स्टॉक']):
         m_qty_front = re.search(r'(?:kitne|kitna|kitni|how\s+many)\s+([a-zA-Z0-9_\-\s]+?)\s+(?:available\s+hain|available\s+hai|available|hain|hai|bache\s+hain|bache\s+hai|bachi\s+hai|in\s+stock)', c_lower)
         if m_qty_front:
             cand = m_qty_front.group(1).strip()
@@ -1313,14 +1313,20 @@ def match_multilingual_intent(query: str, lang: str = "en", session_id: Optional
 
         # 2. Check for overall / catalogue / business-wide margin or profit (only if no specific product)
         if not cand:
-            if any(p in c_lower for p in [
-                'mere business ka gross profit', 'mere business ka profit', 'business ka gross profit', 'business ka profit',
-                'my business profit', 'business gross profit', 'gross profit of my business', 'profit of my business',
-                'margin kya hai', 'margin kitna hai', 'overall margin', 'average margin',
-                'what is the margin', 'what is our margin', 'profit margin kya hai',
-                'overall profit', 'total profit', 'total margin',
-                'कुल मार्जिन', 'औसत मार्जिन', 'मार्जिन क्या है'
-            ]) or c_lower.strip('?.! ') in ('margin', 'gross margin', 'profit margin', 'margin kya hai', 'profit'):
+            has_product_preposition = any(prep in c_lower for prep in [' on ', ' of ', ' for ', ' in ', ' selling ', ' bechne ', ' par ', ' me ', ' mein ', ' ka ', ' ki ', ' ke '])
+            is_overall_margin = (
+                any(p in c_lower for p in [
+                    'mere business ka gross profit', 'mere business ka profit', 'business ka gross profit', 'business ka profit',
+                    'my business profit', 'business gross profit', 'gross profit of my business', 'profit of my business',
+                    'margin kya hai', 'margin kitna hai', 'overall margin', 'average margin',
+                    'what is our margin', 'profit margin kya hai',
+                    'overall profit', 'total profit', 'total margin',
+                    'कुल मार्जिन', 'औसत मार्जिन', 'मार्जिन क्या है'
+                ]) or
+                ('what is the margin' in c_lower and not has_product_preposition) or
+                c_lower.strip('?.! ') in ('margin', 'gross margin', 'profit margin', 'margin kya hai', 'profit', 'what is the margin')
+            )
+            if is_overall_margin:
                 return ("catalogue_margin", {"cost_basis": cost_basis})
 
             # Check if user explicitly asks for an abstract conceptual textbook definition
@@ -1430,12 +1436,18 @@ def match_multilingual_intent(query: str, lang: str = "en", session_id: Optional
                 return (intent_name, {"product_name": cand, "cost_basis": cost_basis})
 
         # Overall / Catalogue margin (no specific product mentioned)
-        if any(p in c_lower for p in [
-            'margin kya hai', 'margin kitna hai', 'overall margin', 'average margin',
-            'what is the margin', 'what is our margin', 'profit margin kya hai',
-            'overall profit', 'total profit', 'total margin',
-            'कुल मार्जिन', 'औसत मार्जिन', 'मार्जिन क्या है'
-        ]) or c_lower.strip('?.! ') in ('margin', 'gross margin', 'profit margin', 'margin kya hai', 'profit'):
+        has_product_preposition = any(prep in c_lower for prep in [' on ', ' of ', ' for ', ' in ', ' selling ', ' bechne ', ' par ', ' me ', ' mein ', ' ka ', ' ki ', ' ke '])
+        is_overall_margin = (
+            any(p in c_lower for p in [
+                'margin kya hai', 'margin kitna hai', 'overall margin', 'average margin',
+                'what is our margin', 'profit margin kya hai',
+                'overall profit', 'total profit', 'total margin',
+                'कुल मार्जिन', 'औसत मार्जिन', 'मार्जिन क्या है'
+            ]) or
+            ('what is the margin' in c_lower and not has_product_preposition) or
+            c_lower.strip('?.! ') in ('margin', 'gross margin', 'profit margin', 'margin kya hai', 'profit', 'what is the margin')
+        )
+        if is_overall_margin:
             return ("catalogue_margin", {"cost_basis": cost_basis})
 
     # 14. Purchase Rate / Last Purchase Rate History

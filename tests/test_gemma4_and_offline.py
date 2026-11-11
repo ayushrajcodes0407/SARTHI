@@ -27,10 +27,10 @@ class TestGemma4AndOfflineSystem(unittest.TestCase):
     def tearDown(self):
         local_llm._ACTIVE_MODEL = None
 
-    def test_01_default_model_is_qwen3_and_gemma4_supported(self):
-        """Verify default model remains qwen3:4b-instruct and gemma4:e2b is supported."""
-        self.assertEqual(local_llm.DEFAULT_OLLAMA_MODEL, "qwen3:4b-instruct")
-        self.assertEqual(local_llm.get_active_model(), "qwen3:4b-instruct")
+    def test_01_default_model_is_gemma4_and_qwen3_supported(self):
+        """Verify default model is gemma4:e2b and qwen3:4b-instruct is fallback/supported."""
+        self.assertEqual(local_llm.DEFAULT_OLLAMA_MODEL, "gemma4:e2b")
+        self.assertEqual(local_llm.get_active_model(), "gemma4:e2b")
         self.assertIn("qwen3:4b-instruct", local_llm.SUPPORTED_MODELS)
         self.assertIn("gemma4:e2b", local_llm.SUPPORTED_MODELS)
         self.assertEqual(local_llm.get_fallback_model("qwen3:4b-instruct"), "gemma4:e2b")
@@ -40,12 +40,12 @@ class TestGemma4AndOfflineSystem(unittest.TestCase):
         """Verify setting active model updates config and fallback."""
         with patch.object(local_llm, "check_ollama_health", return_value={"service_running": True, "available_models": ["gemma4:e2b", "qwen3:4b-instruct"]}):
             with patch.object(local_llm, "unload_model", return_value=True) as mock_unload:
-                ok, msg = local_llm.set_active_model("gemma4:e2b", unload_previous=True)
+                ok, msg = local_llm.set_active_model("qwen3:4b-instruct", unload_previous=True)
                 self.assertTrue(ok)
-                self.assertEqual(local_llm.get_active_model(), "gemma4:e2b")
-                self.assertEqual(local_llm.get_fallback_model(), "qwen3:4b-instruct")
-                # Displaced model qwen3:4b-instruct should have been unloaded
-                mock_unload.assert_called_with("qwen3:4b-instruct")
+                self.assertEqual(local_llm.get_active_model(), "qwen3:4b-instruct")
+                self.assertEqual(local_llm.get_fallback_model(), "gemma4:e2b")
+                # Displaced model gemma4:e2b should have been unloaded
+                mock_unload.assert_called_with("gemma4:e2b")
 
     def test_03_invalid_model_selection_rejected(self):
         """Verify unavailable model selection returns error and preserves active model."""
@@ -53,7 +53,7 @@ class TestGemma4AndOfflineSystem(unittest.TestCase):
             ok, msg = local_llm.set_active_model("nonexistent_model_xyz:99b")
             self.assertFalse(ok)
             self.assertIn("not installed", msg)
-            self.assertEqual(local_llm.get_active_model(), "qwen3:4b-instruct")
+            self.assertEqual(local_llm.get_active_model(), "gemma4:e2b")
 
     def test_04_unload_model_sends_keep_alive_zero(self):
         """Verify unload_model posts keep_alive: 0 to Ollama /api/generate."""
@@ -86,7 +86,7 @@ class TestGemma4AndOfflineSystem(unittest.TestCase):
                 self.assertIsNotNone(res)
                 self.assertEqual(res["intent"], "product_stock")
                 self.assertEqual(res["entity"], "Capacitor")
-                self.assertEqual(res["model"], "qwen3:4b-instruct")
+                self.assertEqual(res["model"], "gemma4:e2b")
                 self.assertFalse(res["fallback_triggered"])
                 self.assertTrue(res["offline_mode"])
 
@@ -104,18 +104,19 @@ class TestGemma4AndOfflineSystem(unittest.TestCase):
         }
         # Simulate primary model HTTP 500 error, then fallback model succeeds
         with patch.object(local_llm, "check_ollama_health", return_value={"service_running": True, "model_available": True, "available_models": ["qwen3:4b-instruct", "gemma4:e2b"]}):
-            with patch("requests.post") as mock_post:
-                mock_primary_fail = MagicMock(status_code=500, text="GPU OOM")
-                mock_fallback_ok = MagicMock(status_code=200)
-                mock_fallback_ok.json.return_value = fake_fallback_resp
-                mock_post.side_effect = [mock_primary_fail, mock_fallback_ok]
+            with patch.object(local_llm, "unload_model", return_value=True):
+                with patch("requests.post") as mock_post:
+                    mock_primary_fail = MagicMock(status_code=500, text="GPU OOM")
+                    mock_fallback_ok = MagicMock(status_code=200)
+                    mock_fallback_ok.json.return_value = fake_fallback_resp
+                    mock_post.side_effect = [mock_primary_fail, mock_fallback_ok]
 
-                res = local_llm.interpret_natural_language("Show all products")
-                self.assertIsNotNone(res)
-                self.assertEqual(res["intent"], "product_list")
-                self.assertEqual(res["model"], "gemma4:e2b")
-                self.assertTrue(res["fallback_triggered"])
-                self.assertTrue(res["offline_mode"])
+                    res = local_llm.interpret_natural_language("Show all products")
+                    self.assertIsNotNone(res)
+                    self.assertEqual(res["intent"], "product_list")
+                    self.assertEqual(res["model"], "qwen3:4b-instruct")
+                    self.assertTrue(res["fallback_triggered"])
+                    self.assertTrue(res["offline_mode"])
 
     def test_07_generate_explanation_fallback_to_deterministic_kb(self):
         """Verify explanation falls back to deterministic offline KB when both models fail."""
@@ -134,18 +135,18 @@ class TestGemma4AndOfflineSystem(unittest.TestCase):
             res = self.app.get('/api/llm/model')
             self.assertEqual(res.status_code, 200)
             data = res.get_json()
-            self.assertEqual(data["active_model"], "qwen3:4b-instruct")
-            self.assertEqual(data["fallback_model"], "gemma4:e2b")
+            self.assertEqual(data["active_model"], "gemma4:e2b")
+            self.assertEqual(data["fallback_model"], "qwen3:4b-instruct")
             self.assertTrue(data["offline_mode"])
 
-        # 2. POST switch to gemma4:e2b
+        # 2. POST switch to qwen3:4b-instruct
         with patch.object(local_llm, "check_ollama_health", return_value={"service_running": True, "available_models": ["qwen3:4b-instruct", "gemma4:e2b"], "loaded_models": []}):
             with patch.object(local_llm, "unload_model", return_value=True):
-                res2 = self.app.post('/api/llm/model', json={"model": "gemma4:e2b"})
+                res2 = self.app.post('/api/llm/model', json={"model": "qwen3:4b-instruct"})
                 self.assertEqual(res2.status_code, 200)
                 data2 = res2.get_json()
-                self.assertEqual(data2["active_model"], "gemma4:e2b")
-                self.assertEqual(data2["fallback_model"], "qwen3:4b-instruct")
+                self.assertEqual(data2["active_model"], "qwen3:4b-instruct")
+                self.assertEqual(data2["fallback_model"], "gemma4:e2b")
 
     def test_09_command_endpoint_offline_metadata(self):
         """Verify /api/command returns offline_mode: True and records active_model."""

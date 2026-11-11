@@ -146,7 +146,9 @@ def route_intent(raw_command: str, context: Optional[Dict[str, Any]] = None, db_
             "display": "Awaiting tactical order...",
             "action": "none",
             "source": "SARTHI Core",
-            "source_type": "system"
+            "source_type": "system",
+            "offline_mode": True,
+            "active_model": model or local_llm.get_active_model()
         }
         if request_id:
             resp["request_id"] = request_id
@@ -163,6 +165,9 @@ def route_intent(raw_command: str, context: Optional[Dict[str, Any]] = None, db_
             category=resp.get("source_type", "assistant"),
             language=detected_lang
         )
+        if isinstance(resp, dict):
+            resp.setdefault("offline_mode", True)
+            resp.setdefault("active_model", model or local_llm.get_active_model())
         if request_id:
             resp["request_id"] = request_id
         return resp
