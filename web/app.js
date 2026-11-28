@@ -1,14 +1,203 @@
 // SARTHI: AI-Powered Business Intelligence Platform — HUD Controller
 
+// ==============================================================================
+// SARTHI API CONFIGURATION & BASE RESOLUTION
+// Resolves the backend API URL dynamically:
+// 1. window.SARTHI_API_BASE (runtime window property)
+// 2. window.__SARTHI_CONFIG__?.API_BASE (runtime configuration object)
+// 3. <meta name="sarthi-api-base" content="..."> (HTML meta tag)
+// 4. Default: "" (relative paths for local development)
+// ==============================================================================
+const BACKEND_NOT_CONNECTED_MSG = "SARTHI's cloud backend is not connected yet. Please try again after deployment.";
+
+function getApiBaseUrl() {
+    if (typeof window !== 'undefined') {
+        if (typeof window.SARTHI_API_BASE === 'string' && window.SARTHI_API_BASE.trim()) {
+            return window.SARTHI_API_BASE.trim().replace(/\/+$/, '');
+        }
+        if (window.__SARTHI_CONFIG__ && typeof window.__SARTHI_CONFIG__.API_BASE === 'string' && window.__SARTHI_CONFIG__.API_BASE.trim()) {
+            return window.__SARTHI_CONFIG__.API_BASE.trim().replace(/\/+$/, '');
+        }
+        if (typeof document !== 'undefined') {
+            const meta = document.querySelector('meta[name="sarthi-api-base"]');
+            if (meta && meta.content && meta.content.trim()) {
+                return meta.content.trim().replace(/\/+$/, '');
+            }
+        }
+    }
+    return '';
+}
+
+function resolveApiUrl(url) {
+    if (typeof url !== 'string') return url;
+    const base = getApiBaseUrl();
+    if (!base) return url;
+
+    // Idempotency: If url is already prefixed with base, do not prefix again
+    if (url.startsWith(base)) {
+        return url;
+    }
+
+    // Relative path starting with /api/
+    if (url.startsWith('/api/')) {
+        return `${base}${url}`;
+    }
+
+    // Same-origin URL pointing to /api/ on current origin (e.g. from Request or URL objects)
+    if (typeof window !== 'undefined' && window.location && window.location.origin) {
+        const originApiPrefix = `${window.location.origin}/api/`;
+        if (url.startsWith(originApiPrefix)) {
+            return `${base}${url.substring(window.location.origin.length)}`;
+        }
+    }
+
+    // External URLs and relative non-api URLs remain unchanged
+    return url;
+}
+
+// Global fetch wrapper to ensure all relative /api/* requests automatically route to the configured API base
+if (typeof window !== 'undefined' && window.fetch) {
+    if (!window._sarthiFetchIntercepted) {
+        const originalFetch = window.fetch.bind(window);
+        window._sarthiOriginalFetch = originalFetch;
+        window.fetch = function(resource, init) {
+            let target = resource;
+            if (typeof resource === 'string') {
+                target = resolveApiUrl(resource);
+            } else if (typeof URL !== 'undefined' && resource instanceof URL) {
+                target = resolveApiUrl(resource.toString());
+            } else if (resource && typeof resource === 'object' && typeof resource.url === 'string') {
+                const resolved = resolveApiUrl(resource.url);
+                if (resolved !== resource.url) {
+                    if (typeof Request !== 'undefined' && resource instanceof Request) {
+                        try {
+                            target = new Request(resolved, resource);
+                        } catch (_reqErr) {
+                            target = resolved;
+                        }
+                    } else {
+                        target = resolved;
+                    }
+                }
+            }
+            return (window._sarthiOriginalFetch || originalFetch)(target, init);
+        };
+        window._sarthiFetchIntercepted = true;
+    }
+}
+
+// Resilient API response parser for robust error handling
+async function safeParseApiResponse(res) {
+    if (!res) {
+        throw new Error(BACKEND_NOT_CONNECTED_MSG);
+    }
+    // Check if status indicates backend unavailable, route unhandled, or gateway error
+    if (res.status === 404 || res.status === 405 || res.status === 502 || res.status === 503 || res.status === 504) {
+        throw new Error(BACKEND_NOT_CONNECTED_MSG);
+    }
+    
+    const contentType = (res.headers && res.headers.get('content-type')) || '';
+    const text = await res.text();
+    
+    // Handle empty bodies
+    if (!text || !text.trim()) {
+        if (res.status === 401) {
+            const err = new Error("Authentication required. Please sign in.");
+            err.status = 401;
+            throw err;
+        }
+        if (res.status === 403) {
+            const err = new Error("Access forbidden. You do not have permission to perform this action.");
+            err.status = 403;
+            throw err;
+        }
+        if (res.status === 429) {
+            const err = new Error("Rate limit exceeded. Please wait before retrying.");
+            err.status = 429;
+            throw err;
+        }
+        throw new Error(BACKEND_NOT_CONNECTED_MSG);
+    }
+    
+    // Detect non-JSON HTML error pages (e.g. Cloudflare Pages SPA fallback or static 404/405 page)
+    const trimmed = text.trim();
+    if (!contentType.includes('application/json') && (trimmed.startsWith('<') || trimmed.toLowerCase().startsWith('<!doctype'))) {
+        if (res.status === 401) {
+            const err = new Error("Authentication required. Please sign in.");
+            err.status = 401;
+            throw err;
+        }
+        if (res.status === 403) {
+            const err = new Error("Access forbidden. You do not have permission to perform this action.");
+            err.status = 403;
+            throw err;
+        }
+        if (res.status === 429) {
+            const err = new Error("Rate limit exceeded. Please wait before retrying.");
+            err.status = 429;
+            throw err;
+        }
+        throw new Error(BACKEND_NOT_CONNECTED_MSG);
+    }
+    
+    let data;
+    try {
+        data = JSON.parse(text);
+    } catch (_parseErr) {
+        if (res.status === 429) {
+            const err = new Error("Rate limit exceeded. Please wait before retrying.");
+            err.status = 429;
+            throw err;
+        }
+        throw new Error(BACKEND_NOT_CONNECTED_MSG);
+    }
+    
+    if (!res.ok) {
+        const errMsg = data.error || data.message || `Request failed with status ${res.status}`;
+        const err = new Error(errMsg);
+        err.status = res.status;
+        err.data = data;
+        throw err;
+    }
+    
+    return data;
+}
+
+function sanitizeErrorMessage(err) {
+    if (!err) return BACKEND_NOT_CONNECTED_MSG;
+    const msg = typeof err === 'string' ? err : (err.message || '');
+    if (!msg || msg === BACKEND_NOT_CONNECTED_MSG) {
+        return BACKEND_NOT_CONNECTED_MSG;
+    }
+    const isTechnical = 
+        msg.includes('Unexpected end of JSON') ||
+        msg.includes('Failed to execute') ||
+        msg.includes('Unexpected token') ||
+        msg.includes('JSON.parse') ||
+        msg.includes('Failed to fetch') ||
+        msg.includes('NetworkError') ||
+        msg.includes('Network request failed') ||
+        msg.includes('Load failed') ||
+        msg.includes('cross-origin') ||
+        msg.includes('CORS') ||
+        msg.includes('The user aborted') ||
+        msg.includes('abort');
+    
+    if (isTechnical) {
+        return BACKEND_NOT_CONNECTED_MSG;
+    }
+    return msg;
+}
+
 let recognition = null;
 let isListening = false;
-let synth = window.speechSynthesis;
+let synth = typeof window !== 'undefined' ? window.speechSynthesis : null;
 let currentBIReport = null;
 let activeBITab = 'overview';
 let isCommandExecuting = false;
 let currentActiveRequestId = null;
 
-if (!window.vantiqSessionId) {
+if (typeof window !== 'undefined' && !window.vantiqSessionId) {
     window.sarthiSessionId = window.vantiqSessionId = 'sess_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
 }
 
@@ -68,59 +257,61 @@ function updateSidebarBackdrop() {
     }
 }
 
-document.addEventListener('DOMContentLoaded', () => {
-    initConversationalWorkspace();
-    initVoiceRecognition();
-    fetchSystemStatus();
-    setInterval(fetchSystemStatus, 2000);
-    initDataImportModule();
-    loadSavedDatasets();
-    initCatalogueModule();
-    initConsoleExampleRotator();
+if (typeof document !== 'undefined') {
+    document.addEventListener('DOMContentLoaded', () => {
+        initConversationalWorkspace();
+        initVoiceRecognition();
+        fetchSystemStatus();
+        setInterval(fetchSystemStatus, 2000);
+        initDataImportModule();
+        loadSavedDatasets();
+        initCatalogueModule();
+        initConsoleExampleRotator();
 
-    // Keyboard shortcut: Spacebar for voice, Escape to close panels, Ctrl+[ and Ctrl+] for sidebars
-    window.addEventListener('keydown', (e) => {
-        const tag = document.activeElement ? document.activeElement.tagName : '';
-        if (e.code === 'Space' && tag !== 'INPUT' && tag !== 'TEXTAREA') {
-            e.preventDefault();
-            toggleVoiceListening();
-        } else if (e.key === 'Escape') {
-            // Close active modal or active sidebars
-            const modals = [
-                'reportPreviewModal',
-                'productDetailModal',
-                'stockAdjustModal',
-                'productFormModal',
-                'spreadsheetMappingModal',
-                'businessReportsModal',
-                'savedDatasetsModal',
-                'documentLibraryModal',
-                'catalogueModal',
-                'biModal'
-            ];
-            let modalClosed = false;
-            for (const id of modals) {
-                const el = document.getElementById(id);
-                if (el && el.style.display !== 'none' && el.style.display !== '') {
-                    el.style.display = 'none';
-                    modalClosed = true;
-                    break;
+        // Keyboard shortcut: Spacebar for voice, Escape to close panels, Ctrl+[ and Ctrl+] for sidebars
+        window.addEventListener('keydown', (e) => {
+            const tag = document.activeElement ? document.activeElement.tagName : '';
+            if (e.code === 'Space' && tag !== 'INPUT' && tag !== 'TEXTAREA') {
+                e.preventDefault();
+                toggleVoiceListening();
+            } else if (e.key === 'Escape') {
+                // Close active modal or active sidebars
+                const modals = [
+                    'reportPreviewModal',
+                    'productDetailModal',
+                    'stockAdjustModal',
+                    'productFormModal',
+                    'spreadsheetMappingModal',
+                    'businessReportsModal',
+                    'savedDatasetsModal',
+                    'documentLibraryModal',
+                    'catalogueModal',
+                    'biModal'
+                ];
+                let modalClosed = false;
+                for (const id of modals) {
+                    const el = document.getElementById(id);
+                    if (el && el.style.display !== 'none' && el.style.display !== '') {
+                        el.style.display = 'none';
+                        modalClosed = true;
+                        break;
+                    }
                 }
+                if (!modalClosed && (isLeftSidebarOpen || isRightSidebarOpen)) {
+                    closeAllSidebars();
+                }
+            } else if ((e.ctrlKey || e.metaKey) && e.key === '[') {
+                e.preventDefault();
+                toggleLeftSidebar();
+            } else if ((e.ctrlKey || e.metaKey) && e.key === ']') {
+                e.preventDefault();
+                toggleRightSidebar();
             }
-            if (!modalClosed && (isLeftSidebarOpen || isRightSidebarOpen)) {
-                closeAllSidebars();
-            }
-        } else if ((e.ctrlKey || e.metaKey) && e.key === '[') {
-            e.preventDefault();
-            toggleLeftSidebar();
-        } else if ((e.ctrlKey || e.metaKey) && e.key === ']') {
-            e.preventDefault();
-            toggleRightSidebar();
-        }
-    });
+        });
 
-    window.addEventListener('resize', updateSidebarBackdrop);
-});
+        window.addEventListener('resize', updateSidebarBackdrop);
+    });
+}
 
 let consecutiveStatusFailures = 0;
 
@@ -157,7 +348,17 @@ async function fetchSystemStatus() {
             return;
         }
 
-        const data = await res.json();
+        const contentType = (res.headers && res.headers.get('content-type')) || '';
+        const text = await res.text();
+        if (!text || !text.trim() || (!contentType.includes('application/json') && text.trim().startsWith('<'))) {
+            consecutiveStatusFailures++;
+            if (consecutiveStatusFailures >= 3) {
+                handleStatusFailure();
+            }
+            return;
+        }
+
+        const data = JSON.parse(text);
         consecutiveStatusFailures = 0;
 
         // Update Date & Time
@@ -169,25 +370,32 @@ async function fetchSystemStatus() {
         // Update CPU & RAM
         const cpu = Math.round(data.cpu || 0);
         const ram = Math.round(data.ram || 0);
-        document.getElementById('cpuVal').textContent = `${cpu}%`;
-        document.getElementById('cpuBar').style.width = `${cpu}%`;
-        document.getElementById('ramVal').textContent = `${ram}%`;
-        document.getElementById('ramBar').style.width = `${ram}%`;
+        const cpuEl = document.getElementById('cpuVal');
+        if (cpuEl) cpuEl.textContent = `${cpu}%`;
+        const cpuBarEl = document.getElementById('cpuBar');
+        if (cpuBarEl) cpuBarEl.style.width = `${cpu}%`;
+        const ramEl = document.getElementById('ramVal');
+        if (ramEl) ramEl.textContent = `${ram}%`;
+        const ramBarEl = document.getElementById('ramBar');
+        if (ramBarEl) ramBarEl.style.width = `${ram}%`;
 
         // Update Battery / Arc Reactor
+        const battValEl = document.getElementById('batteryVal');
+        const battBarEl = document.getElementById('batteryBar');
         if (data.battery) {
             const battP = data.battery.percent;
             const plug = data.battery.power_plugged ? 'Charging' : 'On Arc Core';
-            document.getElementById('batteryVal').textContent = `${battP}% (${plug})`;
-            document.getElementById('batteryBar').style.width = `${battP}%`;
+            if (battValEl) battValEl.textContent = `${battP}% (${plug})`;
+            if (battBarEl) battBarEl.style.width = `${battP}%`;
         } else {
-            document.getElementById('batteryVal').textContent = '100% (STABLE CORE)';
-            document.getElementById('batteryBar').style.width = '100%';
+            if (battValEl) battValEl.textContent = '100% (STABLE CORE)';
+            if (battBarEl) battBarEl.style.width = '100%';
         }
 
         // Update Platform Info
-        if (data.system) {
-            document.getElementById('platformVal').textContent = `${data.system} ${data.release || ''}`;
+        const platformEl = document.getElementById('platformVal');
+        if (platformEl && data.system) {
+            platformEl.textContent = `${data.system} ${data.release || ''}`;
         }
 
         // Update Local AI Telemetry
@@ -1040,7 +1248,7 @@ async function executeCommand(cmd) {
                 session_id: window.sarthiSessionId || window.vantiqSessionId
             })
         });
-        const data = await res.json();
+        const data = await safeParseApiResponse(res);
 
         // Stale response protection: Drop if superseded
         if (data.request_id && data.request_id !== currentActiveRequestId) {
@@ -1465,8 +1673,16 @@ async function executeCommand(cmd) {
 
     } catch (err) {
         hideChatThinking();
-        appendChatMessage('sarthi', `I encountered an operational issue while processing your inquiry: ${err.message}`, { isError: true });
-        logTerminal(`Command execution failed: ${err.message}`, 'system');
+        const displayMsg = sanitizeErrorMessage(err);
+        if (displayMsg === BACKEND_NOT_CONNECTED_MSG) {
+            appendChatMessage('sarthi', displayMsg, { isError: true });
+        } else if (err && (err.status === 401 || err.status === 403 || err.status === 429)) {
+            appendChatMessage('sarthi', displayMsg, { isError: true });
+        } else {
+            appendChatMessage('sarthi', `I encountered an operational issue while processing your inquiry: ${displayMsg}`, { isError: true });
+        }
+        logTerminal(`Command execution failed: ${err && err.message ? err.message : displayMsg}`, 'system');
+        console.error('[SARTHI] Command execution failure:', err);
     } finally {
         isCommandExecuting = false;
         const sendBtn = document.getElementById('sendBtn');
@@ -5936,13 +6152,41 @@ function initComposerDragAndDrop() {
 
 
 // Enterprise UI Hardening: Backdrop Dismissal for Modal Dialogs
-['biModal', 'catalogueModal', 'businessReportsModal', 'savedDatasetsModal', 'documentLibraryModal', 'reportPreviewModal'].forEach(id => {
-    const modalEl = document.getElementById(id);
-    if (modalEl) {
-        modalEl.addEventListener('click', (e) => {
-            if (e.target === modalEl) {
-                modalEl.style.display = 'none';
-            }
-        });
-    }
-});
+if (typeof document !== 'undefined') {
+    ['biModal', 'catalogueModal', 'businessReportsModal', 'savedDatasetsModal', 'documentLibraryModal', 'reportPreviewModal'].forEach(id => {
+        const modalEl = document.getElementById(id);
+        if (modalEl) {
+            modalEl.addEventListener('click', (e) => {
+                if (e.target === modalEl) {
+                    modalEl.style.display = 'none';
+                }
+            });
+        }
+    });
+}
+
+// Window and CommonJS Exports for API Resilience Helpers
+if (typeof window !== 'undefined') {
+    window.SARTHI_CORE = window.SARTHI_CORE || {};
+    window.SARTHI_CORE.getApiBaseUrl = getApiBaseUrl;
+    window.SARTHI_CORE.resolveApiUrl = resolveApiUrl;
+    window.SARTHI_CORE.safeParseApiResponse = safeParseApiResponse;
+    window.SARTHI_CORE.sanitizeErrorMessage = sanitizeErrorMessage;
+    window.SARTHI_CORE.BACKEND_NOT_CONNECTED_MSG = BACKEND_NOT_CONNECTED_MSG;
+    window.SARTHI_CORE.executeCommand = executeCommand;
+    window.SARTHI_CORE.fetchSystemStatus = fetchSystemStatus;
+    window.SARTHI_CORE.handleStatusFailure = handleStatusFailure;
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+        getApiBaseUrl,
+        resolveApiUrl,
+        safeParseApiResponse,
+        sanitizeErrorMessage,
+        BACKEND_NOT_CONNECTED_MSG,
+        executeCommand,
+        fetchSystemStatus,
+        handleStatusFailure
+    };
+}
